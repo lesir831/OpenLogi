@@ -3,6 +3,16 @@ name: Build macOS ARM64 DMG
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: GitHub-hosted macOS runner label (arm64 native or intel cross-compile to arm64).
+        type: choice
+        required: false
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
+          - macos-26-intel
+          - macos-15-intel
       stamp_version:
         description: Optional version to stamp before building (empty uses workspace version).
         type: string
@@ -10,8 +20,8 @@ on:
         default: ""
 
 concurrency:
-  group: build-macos-arm64-${{ github.ref }}
-  cancel-in-progress: false
+  group: build-macos-arm64-${{ github.ref }}-${{ inputs.runner || 'macos-15' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,8 +33,8 @@ env:
 
 jobs:
   macos-arm64:
-    name: macOS DMG (arm64)
-    runs-on: macos-26
+    name: macOS DMG (arm64 on ${{ inputs.runner || 'macos-15' }})
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -47,8 +57,10 @@ jobs:
           shared-key: macos-arm64-release
           cache-targets: false
 
-      - name: Verify runner architecture
-        run: test "$(uname -m)" = arm64
+      - name: Runner info
+        run: |
+          uname -a
+          sw_vers
 
       - name: Select Xcode 26
         run: |
