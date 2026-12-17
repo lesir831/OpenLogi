@@ -7,12 +7,10 @@ on:
         description: GitHub-hosted macOS runner label (arm64 native or intel cross-compile to arm64).
         type: choice
         required: false
-        default: macos-15
+        default: macos-26-intel
         options:
-          - macos-15
-          - macos-26
           - macos-26-intel
-          - macos-15-intel
+          - macos-26
       stamp_version:
         description: Optional version to stamp before building (empty uses workspace version).
         type: string
@@ -20,7 +18,7 @@ on:
         default: ""
 
 concurrency:
-  group: build-macos-arm64-${{ github.ref }}-${{ inputs.runner || 'macos-15' }}
+  group: build-macos-arm64-${{ github.ref }}-${{ inputs.runner || 'macos-26-intel' }}
   cancel-in-progress: true
 
 env:
@@ -33,8 +31,8 @@ env:
 
 jobs:
   macos-arm64:
-    name: macOS DMG (arm64 on ${{ inputs.runner || 'macos-15' }})
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    name: macOS DMG (arm64 on ${{ inputs.runner || 'macos-26-intel' }})
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -89,7 +87,15 @@ jobs:
             brew-macos-${{ runner.arch }}-
 
       - name: Install packaging tools
-        run: brew install librsvg create-dmg cargo-bundle
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          brew install create-dmg
+          if ! brew install --force-bottle cargo-bundle; then
+            cargo install cargo-bundle --locked
+          fi
 
       - name: Stamp version
         if: ${{ inputs.stamp_version != '' }}
