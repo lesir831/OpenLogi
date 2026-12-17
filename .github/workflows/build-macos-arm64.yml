@@ -76,26 +76,12 @@ jobs:
           echo "Building with $xcode"
           "$xcode/Contents/Developer/usr/bin/xcodebuild" -version
 
-      - name: Cache Homebrew downloads
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/Library/Caches/Homebrew
-            ~/Library/Caches/Homebrew/downloads
-          key: brew-macos-${{ runner.arch }}-librsvg-create-dmg-cargo-bundle-v2
-          restore-keys: |
-            brew-macos-${{ runner.arch }}-
-
       - name: Install packaging tools
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
-          brew install create-dmg
-          if ! brew install --force-bottle cargo-bundle; then
-            cargo install cargo-bundle --locked
-          fi
+          git clone --depth 1 https://github.com/create-dmg/create-dmg.git "$RUNNER_TEMP/create-dmg"
+          echo "$RUNNER_TEMP/create-dmg" >> "$GITHUB_PATH"
+          cargo install cargo-bundle --locked
 
       - name: Stamp version
         if: ${{ inputs.stamp_version != '' }}
