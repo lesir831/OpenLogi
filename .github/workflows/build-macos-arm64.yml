@@ -1,0 +1,157 @@
+name: Build macOS ARM64 DMG
+
+on:
+  workflow_dispatch:
+    inputs:
+      stamp_version:
+        description: Optional version to stamp before building (empty uses workspace version).
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: build-macos-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_GHA_RW_MODE: ${{ !inputs.stamp_version && 'READ_WRITE' || 'READ_ONLY' }}
+
+jobs:
+  macos-arm64:
+    name: macOS DMG (arm64)
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      OPENLOGI_BUNDLE_ASSETS: ${{ vars.OPENLOGI_BUNDLE_ASSETS }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.16.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-cargo
+          shared-key: macos-arm64-release
+          cache-targets: false
+
+      - name: Verify runner architecture
+        run: test "$(uname -m)" = arm64
+
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          xcode=$(printf '%s\n' /Applications/Xcode_26*.app | sort -V | tail -1)
+          if [ ! -d "$xcode" ]; then
+            xcode="/Applications/Xcode.app"
+          fi
+          if [ ! -d "$xcode" ]; then
+            echo "No Xcode installation found on this runner." >&2
+            exit 1
+          fi
+          echo "OPENLOGI_DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Building with $xcode"
+          "$xcode/Contents/Developer/usr/bin/xcodebuild" -version
+
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/Homebrew
+            ~/Library/Caches/Homebrew/downloads
+          key: brew-macos-${{ runner.arch }}-librsvg-create-dmg-cargo-bundle-v2
+          restore-keys: |
+            brew-macos-${{ runner.arch }}-
+
+      - name: Install packaging tools
+        run: brew install librsvg create-dmg cargo-bundle
+
+      - name: Stamp version
+        if: ${{ inputs.stamp_version != '' }}
+        shell: bash
+        env:
+          STAMP_VERSION: ${{ inputs.stamp_version }}
+        run: cargo run -q -p xtask -- release stamp-version --version "$STAMP_VERSION"
+
+      - name: Build and package OpenLogi (arm64)
+        run: |
+          set -euo pipefail
+          if ! cargo run -p xtask -- macos package --target aarch64-apple-darwin; then
+            if [ -d "target/release/bundle/osx/OpenLogi.app" ] && [ ! -f "target/release/OpenLogi.dmg" ]; then
+              echo "::warning::xtask create-dmg failed (likely headless Finder automation); falling back to headless DMG creation"
+              rm -f target/release/OpenLogi.dmg
+              if ! create-dmg --skip-jenkins --format ULMO --volname OpenLogi \
+                --app-drop-link 548 250 --hide-extension OpenLogi.app \
+                target/release/OpenLogi.dmg target/release/bundle/osx/OpenLogi.app; then
+                rm -rf target/release/dmg-stage target/release/OpenLogi.dmg
+                mkdir -p target/release/dmg-stage
+                cp -R target/release/bundle/osx/OpenLogi.app target/release/dmg-stage/
+                ln -s /Applications target/release/dmg-stage/Applications
+                hdiutil create -volname OpenLogi -srcfolder target/release/dmg-stage -ov -format ULMO target/release/OpenLogi.dmg
+              fi
+            else
+              exit 1
+            fi
+          fi
+
+      - name: Verify bundled architectures
+        run: |
+          set -euo pipefail
+          app="target/release/bundle/osx/OpenLogi.app"
+          binaries=(
+            "$app/Contents/MacOS/openlogi-desktop"
+            "$app/Contents/MacOS/openlogi"
+            "$app/Contents/Library/LoginItems/OpenLogi Agent.app/Contents/MacOS/openlogi-agent"
+            "$app/Contents/Library/LoginItems/OpenLogi Overlay.app/Contents/MacOS/openlogi-overlay"
+          )
+          for binary in "${binaries[@]}"; do
+            archs=$(lipo -archs "$binary")
+            echo "$binary: $archs"
+            test "$archs" = "arm64"
+          done
+
+      - name: Verify production bundle identities
+        run: |
+          set -euo pipefail
+          app="target/release/bundle/osx/OpenLogi.app"
+          plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist"; }
+          check() {
+            [ "$(plist "$1" CFBundleIdentifier)" = "$2" ]
+            [ "$(plist "$1" CFBundleName)" = "$3" ]
+            [ "$(plist "$1" CFBundleDisplayName)" = "$3" ]
+            [ -f "$1/Contents/Resources/AppIcon.icns" ]
+          }
+          check "$app" "org.openlogi.openlogi" "OpenLogi"
+          check "$app/Contents/Library/LoginItems/OpenLogi Agent.app" "org.openlogi.agent" "OpenLogi Agent"
+          check "$app/Contents/Library/LoginItems/OpenLogi Overlay.app" "org.openlogi.overlay" "OpenLogi Overlay"
+
+      - name: Collect DMG artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          short_sha="$(git rev-parse --short HEAD)"
+          ref_name="${GITHUB_REF_NAME:-dev}"
+          ref_name="${ref_name//\//-}"
+          dmg_name="OpenLogi-${ref_name}-${short_sha}-macos-arm64.dmg"
+          cp target/release/OpenLogi.dmg "dist/${dmg_name}"
+          (cd dist && shasum -a 256 "${dmg_name}" > "${dmg_name}.sha256")
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenLogi-macos-dmg-arm64
+          path: dist/*
+          if-no-files-found: error
