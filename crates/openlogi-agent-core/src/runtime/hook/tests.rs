@@ -75,9 +75,9 @@ fn held_for_swipe(press: PressToken) -> PressPhase {
     PressPhase::HeldAsGesture { hold }
 }
 
-/// The token of a released hold and whether it was a click; `None` for any
-/// other release.
-fn ended_hold(released: Option<PressPhase>) -> Option<(PressToken, bool)> {
+/// The token of a released hold and any gesture resolved on release; `None` for
+/// any other release.
+fn ended_hold(released: Option<PressPhase>) -> Option<(PressToken, Option<GestureDirection>)> {
     match released? {
         PressPhase::HeldAsGesture { hold } => Some(hold.end()),
         _ => None,
@@ -162,7 +162,7 @@ fn accumulate_tags_a_committed_swipe_with_the_held_press() {
     );
     assert_eq!(
         ended_hold(presses.release(ButtonId::Back)),
-        Some((press, false))
+        Some((press, None))
     );
 }
 
@@ -260,7 +260,7 @@ fn begin_is_first_wins_while_a_hold_is_active() {
     ));
     assert_eq!(
         ended_hold(presses.release(ButtonId::Back)),
-        Some((first, false))
+        Some((first, None))
     );
 }
 
@@ -272,7 +272,7 @@ fn end_matches_the_held_button_and_returns_its_token() {
     assert_eq!(ended_hold(presses.release(ButtonId::Forward)), None);
     assert_eq!(
         ended_hold(presses.release(ButtonId::Back)),
-        Some((press, true))
+        Some((press, Some(GestureDirection::Click)))
     );
 }
 
@@ -1333,5 +1333,241 @@ fn a_re_press_ends_a_lost_hold_before_its_motion_commits_a_phantom_swipe() {
         "no swipe fired"
     );
     assert_eq!(back(false), EventDisposition::Suppress);
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn fast_flick_dispatches_mid_motion_without_clicking_on_release() {
+    use super::super::button::ButtonRuntimeEvent;
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Click, Action::ShowDesktop),
+                (GestureDirection::Right, Action::NextDesktop),
+            ]),
+        )]),
+        ..HookMaps::default()
+    }));
+    let m650 = m650_bluetooth();
+    let back = |pressed| {
+        handle_button(
+            ButtonId::Back,
+            pressed,
+            Some(&m650),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+        )
+    };
+
+    assert_eq!(back(true), EventDisposition::Suppress);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Started(_))
+    ));
+
+    // Fast horizontal flick finishes well inside the 160 ms hold gate.
+    for dx in [120, 140, 160, 220, 182] {
+        assert_eq!(
+            handle_moved(dx, 2, &hooks, &dispatcher),
+            EventDisposition::PassThrough
+        );
+    }
+    let ButtonRuntimeEvent::Triggered { action, .. } = events
+        .recv_timeout(Duration::from_secs(1))
+        .expect("fast flick swipe trigger")
+    else {
+        panic!("expected fast flick swipe Triggered event");
+    };
+    assert_eq!(action, Action::NextDesktop);
+
+    assert_eq!(back(false), EventDisposition::Suppress);
+    assert!(
+        matches!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Ok(ButtonRuntimeEvent::Ended { .. })
+        ),
+        "expected Ended without a trailing Click"
+    );
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn moderate_swipe_before_hold_gate_dispatches_on_post_gate_release() {
+    use super::super::button::ButtonRuntimeEvent;
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Click, Action::ShowDesktop),
+                (GestureDirection::Left, Action::PreviousDesktop),
+            ]),
+        )]),
+        ..HookMaps::default()
+    }));
+    let m650 = m650_bluetooth();
+    let back = |pressed| {
+        handle_button(
+            ButtonId::Back,
+            pressed,
+            Some(&m650),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+        )
+    };
+
+    assert_eq!(back(true), EventDisposition::Suppress);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Started(_))
+    ));
+
+    // Moderate travel (< GESTURE_FLICK_DISTANCE) before 160 ms stays pending.
+    assert_eq!(
+        handle_moved(-120, 5, &hooks, &dispatcher),
+        EventDisposition::PassThrough
+    );
+    assert!(
+        events.recv_timeout(Duration::from_millis(50)).is_err(),
+        "moderate travel before 160 ms must wait for the hold gate"
+    );
+
+    // No further motion arrives; the hold ages past 160 ms before release.
+    PRESSES.with_borrow_mut(|presses| {
+        for phase in presses.phases.values_mut() {
+            if let PressPhase::HeldAsGesture { hold } = phase {
+                hold.swipe.backdate_hold_for_test();
+            }
+        }
+    });
+    assert_eq!(back(false), EventDisposition::Suppress);
+    let ButtonRuntimeEvent::Triggered { action, .. } = events
+        .recv_timeout(Duration::from_secs(1))
+        .expect("release-time swipe trigger")
+    else {
+        panic!("expected release-time swipe Triggered event");
+    };
+    assert_eq!(action, Action::PreviousDesktop);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Ended { .. })
+    ));
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn release_time_swipe_falls_back_to_click_on_sparse_gesture_map() {
+    use super::super::button::ButtonRuntimeEvent;
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    // Sparse map: explicit Click, no Left entry — matches mid-motion fallback.
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([(GestureDirection::Click, Action::ShowDesktop)]),
+        )]),
+        ..HookMaps::default()
+    }));
+    let m650 = m650_bluetooth();
+    let back = |pressed| {
+        handle_button(
+            ButtonId::Back,
+            pressed,
+            Some(&m650),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+        )
+    };
+
+    assert_eq!(back(true), EventDisposition::Suppress);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Started(_))
+    ));
+    assert_eq!(
+        handle_moved(-120, 5, &hooks, &dispatcher),
+        EventDisposition::PassThrough
+    );
+    PRESSES.with_borrow_mut(|presses| {
+        for phase in presses.phases.values_mut() {
+            if let PressPhase::HeldAsGesture { hold } = phase {
+                hold.swipe.backdate_hold_for_test();
+            }
+        }
+    });
+    assert_eq!(back(false), EventDisposition::Suppress);
+    let ButtonRuntimeEvent::Triggered { action, .. } = events
+        .recv_timeout(Duration::from_secs(1))
+        .expect("click fallback on sparse map")
+    else {
+        panic!("expected click fallback Triggered event");
+    };
+    assert_eq!(action, Action::ShowDesktop);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Ended { .. })
+    ));
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn quick_tap_with_modest_drift_still_dispatches_click_on_release() {
+    use super::super::button::ButtonRuntimeEvent;
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Click, Action::ShowDesktop),
+                (GestureDirection::Right, Action::NextDesktop),
+            ]),
+        )]),
+        ..HookMaps::default()
+    }));
+    let m650 = m650_bluetooth();
+    let back = |pressed| {
+        handle_button(
+            ButtonId::Back,
+            pressed,
+            Some(&m650),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+        )
+    };
+
+    assert_eq!(back(true), EventDisposition::Suppress);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Started(_))
+    ));
+    assert_eq!(
+        handle_moved(120, 5, &hooks, &dispatcher),
+        EventDisposition::PassThrough
+    );
+    assert_eq!(back(false), EventDisposition::Suppress);
+    let ButtonRuntimeEvent::Triggered { action, .. } = events
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Click on pre-gate release with modest drift")
+    else {
+        panic!("expected Click Triggered event");
+    };
+    assert_eq!(action, Action::ShowDesktop);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Ended { .. })
+    ));
     assert!(owner.shutdown());
 }

@@ -4,6 +4,41 @@ Durable "why we did it this way" records that are not obvious from the code.
 Add a dated entry when a non-obvious architectural or dependency decision is
 made or revisited.
 
+## 2026-12: Fast swipe flicks bypass the 160 ms hold gate and held releases re-evaluate travel
+
+`SwipeAccumulator` kept the 160 ms hold gate (`GESTURE_HOLD_FOR_SWIPE`) so a
+quick click whose cursor drifted never fires a swipe, and committed swipes
+only on motion reports arriving after 160 ms. Real-hardware traces on MX
+Master mice showed two false-click failure modes under that rule:
+
+- Fast horizontal wrist flicks covering 600–930 raw-XY units frequently emit
+  their last motion report around 140–158 ms and release at 156–173 ms, so
+  every sample landed before 160 ms and `end()` reported `Click`.
+- Moderate swipes (50–299 units) whose motion stopped before 160 ms and whose
+  button stayed held past 160 ms also resolved to `Click` because release never
+  re-checked accumulated travel.
+
+Both gaps are closed in `openlogi-core::binding::swipe` without weakening the
+160 ms / 50 / 40 defaults or dropping click-drift protection:
+
+- **Fast-flick bypass (`GESTURE_FLICK_DISTANCE = 300`, 6× threshold).** Straight
+  travel reaching 300 units commits immediately mid-motion before 160 ms,
+  subject to the same `detect_swipe` straightness band.
+- **Pre-gate repeat suppression and arc-tail guard.** Continuation arriving
+  before 160 ms after an early flick belongs to that flick and does not feed
+  `GESTURE_REPEAT_DISTANCE` (preventing 950–2000-unit sweeps from
+  double-firing). While no reversal is under way, any non-backtracking report
+  (`along >= 0`) is treated as part of the current stroke so a curved wrist
+  tail cannot commit a perpendicular swipe; a 250 ms rest starts a fresh
+  stroke.
+- **Gate-satisfied release fallback.** `SwipeAccumulator::end()` returns
+  `Option<GestureDirection>`: `None` when idle or a swipe already committed
+  (including after a rest), `detect_swipe(dx, dy).or(Some(Click))` when an
+  uncommitted hold passed 160 ms by release time, and `Some(Click)` for
+  pre-gate releases below 300 units. Both consumers (`openlogi-device` HID++
+  capture and `openlogi-agent-core` OS hook) dispatch the returned direction
+  through the same path as mid-motion commits.
+
 ## 2026-11: The virtual HID keyboard reports Apple's vendor ID
 
 The virtual keyboard first set no vendor or product ID, so both read as 0.

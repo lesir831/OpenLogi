@@ -764,6 +764,24 @@ and turning gestures back on restores the saved directions. The setting is per
 device, not per application: an app profile that gives the button its own
 action replaces the wheel hold in that application.
 
+A button in gesture mode resolves swipes across both HID++ raw-XY capture and
+the OS mouse hook using the same thresholds:
+
+- **Mid-motion commit:** after 160 ms of hold, straight travel of at least 50
+  raw-XY units (with cross-axis drift within `max(40, 35%)`) commits a
+  directional swipe immediately. A fast straight flick reaching 300 units
+  commits mid-motion immediately without waiting for the 160 ms hold gate.
+- **Chaining and repeats:** once committed, passing the 160 ms hold gate lets
+  reversals fire at the 50-unit threshold and continuous motion repeat every
+  600 units (before 160 ms, a reversal requires 300 units and continuation
+  after an early flick does not accrue toward a repeat). A curved tail on the
+  same stroke does not turn perpendicular; a 250 ms rest starts a fresh stroke.
+- **Release fallback:** releasing a hold that already swiped fires nothing
+  else. Releasing after 160 ms with no mid-motion commit classifies any
+  accumulated travel as a swipe before falling back to `Click`. Quick taps
+  released before 160 ms with modest cursor drift (under 300 units) stay
+  `Click`.
+
 An Actions Ring entry wraps the action and may add an icon or literal label:
 
 ```toml

@@ -155,9 +155,11 @@ const HOLD_STALE_AFTER: Duration = Duration::from_secs(10);
 
 /// A gesture button's (Middle/Back/Forward) press held for a swipe. The swipe
 /// detection itself is the hold's own [`SwipeAccumulator`], which commits a
-/// swipe *mid-motion* like the HID++ gesture-button path in `openlogi-hid`; a
-/// hold that never commits a direction is a plain click, fired on release.
-/// The accumulator begins and ends with the hold that owns it.
+/// swipe *mid-motion* (after the hold gate or immediately on a fast flick) like
+/// the HID++ gesture-button path in `openlogi-hid`; on release, an uncommitted
+/// hold re-evaluates accumulated travel once the hold gate has passed before
+/// falling back to a plain click. The accumulator begins and ends with the hold
+/// that owns it.
 #[derive(Debug)]
 struct GestureHold {
     started_at: Instant,
@@ -177,11 +179,13 @@ impl GestureHold {
         }
     }
 
-    /// End the hold, returning its exact token and whether it was a click. A
-    /// hold that committed a swipe returns `false`.
-    fn end(mut self) -> (PressToken, bool) {
-        let was_click = self.swipe.end();
-        (self.press, was_click)
+    /// End the hold, returning its exact token and any gesture resolved on
+    /// release: a swipe whose accumulated travel qualified once the hold gate
+    /// passed, [`GestureDirection::Click`] when nothing swiped, or `None` when
+    /// a swipe already fired mid-motion.
+    fn end(mut self) -> (PressToken, Option<GestureDirection>) {
+        let direction = self.swipe.end();
+        (self.press, direction)
     }
 }
 
@@ -605,13 +609,16 @@ fn end_press(
     let disposition = phase.disposition();
     match phase {
         PressPhase::HeldAsGesture { hold } => {
-            let (press, was_click) = hold.end();
-            if was_click {
+            let (press, resolved) = hold.end();
+            if let Some(dir) = resolved {
                 let action = hooks
                     .try_read()
                     .ok()
-                    .map(|m| resolve_gesture_click(&m.gestures, id));
+                    .map(|m| resolve_gesture_action(&m.gestures, id, dir));
                 if let Some(action) = action {
+                    if dir != GestureDirection::Click {
+                        debug!(button = %id, ?dir, "gesture swipe committed on release");
+                    }
                     dispatcher.try_dispatch_while_pressed(&press, &action);
                 }
             }
@@ -652,12 +659,10 @@ fn handle_moved(
 ) -> EventDisposition {
     let commit = PRESSES.with_borrow_mut(|presses| presses.accumulate(delta_x, delta_y));
     if let Some((press, button, dir)) = commit {
-        let action = hooks.try_read().ok().map(|m| {
-            m.gestures
-                .get(&button)
-                .and_then(|dirs| dirs.get(&dir).cloned())
-                .unwrap_or_else(|| resolve_gesture_click(&m.gestures, button))
-        });
+        let action = hooks
+            .try_read()
+            .ok()
+            .map(|m| resolve_gesture_action(&m.gestures, button, dir));
         if let Some(action) = action {
             debug!(button = %button, ?dir, "gesture swipe committed");
             dispatcher.try_dispatch_while_pressed(&press, &action);
@@ -814,6 +819,22 @@ pub fn start(
             None
         }
     }
+}
+
+/// The action a gesture button's resolved direction should fire: its explicit
+/// entry for `direction` (honoring an explicit [`Action::None`] / "Do Nothing"),
+/// or [`resolve_gesture_click`] when `direction` is absent from a sparse /
+/// hand-edited map (or when the button left the gesture set mid-hold). Used by
+/// both mid-motion swipes and release-time resolution so both paths agree.
+fn resolve_gesture_action(
+    gestures: &BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
+    id: ButtonId,
+    direction: GestureDirection,
+) -> Action {
+    gestures
+        .get(&id)
+        .and_then(|dirs| dirs.get(&direction).cloned())
+        .unwrap_or_else(|| resolve_gesture_click(gestures, id))
 }
 
 /// The action a gesture button's plain (no-swipe) click should fire: its

@@ -903,3 +903,81 @@ fn raw_wheel_that_cannot_be_attributed_or_scaled_is_dropped() {
     );
     assert_eq!(held_wheel(&mut rx), []);
 }
+
+#[test]
+fn fast_flick_commits_mid_motion_without_waiting_for_the_hold_gate() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut acc = CaptureAccum::default();
+
+    handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+    stale_report(&mut acc, &tx);
+    // Do NOT backdate: a clean fast flick (>= GESTURE_FLICK_DISTANCE) commits
+    // mid-motion at 300 units before the 160 ms hold gate; the remaining 628
+    // units (>= GESTURE_REPEAT_DISTANCE) must not double-fire pre-gate, and
+    // release must not fire Click.
+    for dx in [100, 100, 100, 220, 208, 200] {
+        handle_reprog(
+            &mut acc,
+            RawControlEvent::RawXy { dx, dy: 4 },
+            GESTURE,
+            &[],
+            &[],
+            &tx,
+        );
+    }
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Right
+        ))
+    );
+    assert!(
+        next_gesture(&mut rx).is_err(),
+        "pre-gate flick continuation must not double-fire"
+    );
+
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+    assert!(
+        next_gesture(&mut rx).is_err(),
+        "a fast flick must not also emit Click on release"
+    );
+}
+
+#[test]
+fn moderate_swipe_before_hold_gate_commits_on_post_gate_release() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut acc = CaptureAccum::default();
+
+    handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+    stale_report(&mut acc, &tx);
+    // Moderate travel (< 300) arrives before 160 ms: holds back mid-motion.
+    handle_reprog(
+        &mut acc,
+        RawControlEvent::RawXy { dx: -120, dy: 5 },
+        GESTURE,
+        &[],
+        &[],
+        &tx,
+    );
+    assert!(
+        next_gesture(&mut rx).is_err(),
+        "moderate travel before 160 ms waits for the hold gate"
+    );
+
+    // No further motion arrives; button releases after 160 ms.
+    acc.backdate_hold_for_test();
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Left
+        ))
+    );
+    assert!(
+        next_gesture(&mut rx).is_err(),
+        "release-committed swipe must not also emit Click"
+    );
+}

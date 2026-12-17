@@ -156,15 +156,20 @@ impl CaptureAccum {
                     },
                     previous => {
                         // No holder, or the holder released: a released hold that
-                        // never committed a direction is a plain click...
+                        // never committed mid-motion resolves on release — a
+                        // swipe if travel qualified once the hold gate passed, or
+                        // a plain click otherwise...
                         if let HoldState::Holding {
                             button, mut swipe, ..
                         } = previous
-                            && swipe.end()
+                            && let Some(direction) = swipe.end()
                         {
-                            debug!(%button, "gesture click");
-                            let _ =
-                                sink.send(CapturedInput::Gesture(button, GestureDirection::Click));
+                            if direction == GestureDirection::Click {
+                                debug!(%button, "gesture click");
+                            } else {
+                                debug!(?direction, %button, "gesture committed on release");
+                            }
+                            let _ = sink.send(CapturedInput::Gesture(button, direction));
                         }
                         // ...and the first still-held source begins (or takes
                         // over) the hold. A source not down in the previous event
