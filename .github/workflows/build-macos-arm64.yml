@@ -24,6 +24,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   MACOSX_DEPLOYMENT_TARGET: "13.0"
   RUSTC_WRAPPER: sccache
   SCCACHE_GHA_ENABLED: "true"
@@ -33,7 +35,7 @@ jobs:
   macos-arm64:
     name: macOS DMG (arm64 on ${{ inputs.runner || 'macos-26-intel' }})
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -76,12 +78,21 @@ jobs:
           echo "Building with $xcode"
           "$xcode/Contents/Developer/usr/bin/xcodebuild" -version
 
+      - name: Cache cargo-bundle
+        id: cache-cargo-bundle
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-bundle
+          key: cargo-bundle-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install packaging tools
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/create-dmg/create-dmg.git "$RUNNER_TEMP/create-dmg"
           echo "$RUNNER_TEMP/create-dmg" >> "$GITHUB_PATH"
-          cargo install cargo-bundle --locked
+          if ! command -v cargo-bundle >/dev/null 2>&1; then
+            cargo install --debug cargo-bundle --locked
+          fi
 
       - name: Stamp version
         if: ${{ inputs.stamp_version != '' }}
