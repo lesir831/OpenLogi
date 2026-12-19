@@ -1103,6 +1103,8 @@ impl Orchestrator {
     /// capture state, and bindings share the one lock the callback reads, so
     /// a device switch cannot combine facts from two devices.
     fn publish_hook_maps(&self, mut maps: HookMaps) {
+        // HID++ also reads the delay when the selected device has no hook bindings.
+        maps.swipe_hold_ms = self.config.app_settings.swipe_hold_ms;
         match self.shared.hook_maps.write() {
             Ok(mut current) => {
                 maps.shift_held = std::mem::take(&mut current.shift_held);

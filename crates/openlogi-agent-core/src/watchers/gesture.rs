@@ -831,6 +831,15 @@ fn spawn_session(
     let done_key = physical_key;
     let session_route = target.route.clone();
     let session_spec = target.spec.clone();
+    // Only read the live setting when a new hold begins. Changing a delay
+    // must not tear down diversions or cancel an existing gesture.
+    let hooks = channels.hook_maps.clone();
+    let swipe_delay = move || {
+        hooks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .swipe_hold_ms
+    };
     let slot = Arc::clone(&channels.access.channel);
     let registry = channels.access.registry.clone();
     let device_io = channels.access.device_io.clone();
@@ -841,6 +850,7 @@ fn spawn_session(
         match run_capture_session(
             session_route,
             session_spec,
+            swipe_delay,
             CaptureHost {
                 sink: session_tx,
                 shutdown: stop_rx,

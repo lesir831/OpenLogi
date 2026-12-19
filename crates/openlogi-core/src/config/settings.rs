@@ -271,6 +271,9 @@ pub struct AppSettings {
     /// only diverted from native scrolling once this leaves the default.
     #[serde(default)]
     pub thumbwheel_sensitivity: ThumbwheelSensitivity,
+    /// Minimum hold before ordinary gesture motion counts as a swipe.
+    #[serde(default, skip_serializing_if = "SwipeHoldDelay::is_default")]
+    pub swipe_hold_ms: SwipeHoldDelay,
     /// Light/dark appearance preference. Defaults to following the OS.
     #[serde(default)]
     pub appearance: Appearance,
@@ -316,6 +319,55 @@ pub struct AppSettings {
     /// Logi Options+; off switches instantly. Only macOS reads it.
     #[serde(default = "default_true")]
     pub animate_desktop_switch: bool,
+}
+
+const MAX_SWIPE_HOLD_MS: u16 = 500;
+
+/// Delay in milliseconds before a gesture button accepts a regular swipe.
+/// Fast flicks can commit earlier. Zero removes the delay, keeping the distance test.
+#[nutype(
+    const_fn,
+    validate(less_or_equal = MAX_SWIPE_HOLD_MS),
+    derive(Debug, Clone, Copy, PartialEq, Eq, Into, Display, Serialize, Deserialize)
+)]
+pub struct SwipeHoldDelay(u16);
+
+impl SwipeHoldDelay {
+    /// Accept qualifying motion as soon as the button is down.
+    pub const MIN: Self = Self::checked(0);
+    /// The original click-drift protection for existing configurations.
+    pub const DEFAULT: Self = Self::checked(160);
+    /// Longest supported delay.
+    pub const MAX: Self = Self::checked(MAX_SWIPE_HOLD_MS);
+
+    const fn checked(ms: u16) -> Self {
+        match Self::try_new(ms) {
+            Ok(value) => value,
+            Err(_) => panic!("invalid swipe hold delay"),
+        }
+    }
+
+    // Leave old configurations readable by earlier versions until the user
+    // actually chooses a custom delay.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's skip_serializing_if requires a fn(&T) -> bool signature"
+    )]
+    fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+
+    /// The duration to use for a new gesture hold.
+    #[must_use]
+    pub fn duration(self) -> Duration {
+        Duration::from_millis(u64::from(self.into_inner()))
+    }
+}
+
+impl Default for SwipeHoldDelay {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 const SENSITIVITY_MIN: u8 = 1;
@@ -512,6 +564,7 @@ impl Default for AppSettings {
             asset_source: AssetSourcePreference::Automatic,
             language: None,
             thumbwheel_sensitivity: ThumbwheelSensitivity::DEFAULT,
+            swipe_hold_ms: SwipeHoldDelay::DEFAULT,
             appearance: Appearance::System,
             ui_scale: UiScale::Normal,
             device_view_mode: DeviceViewMode::Grid,
@@ -1078,6 +1131,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swipe_hold_delay_defaults_roundtrips_and_rejects_out_of_range_values() {
+        let old: AppSettings = toml::from_str("smooth_scroll = true").unwrap();
+        assert_eq!(old.swipe_hold_ms.duration(), Duration::from_millis(160));
+        assert_eq!(old.swipe_hold_ms, AppSettings::default().swipe_hold_ms);
+        assert!(!toml::to_string(&old).unwrap().contains("swipe_hold_ms"));
+        for ms in [0, 85, 500] {
+            let settings: AppSettings = toml::from_str(&format!("swipe_hold_ms = {ms}")).unwrap();
+            let saved = toml::to_string(&settings).unwrap();
+            let restored: AppSettings = toml::from_str(&saved).unwrap();
+            assert_eq!(restored.swipe_hold_ms.duration(), Duration::from_millis(ms));
+        }
+        for ms in ["-1", "501", "1.5"] {
+            toml::from_str::<AppSettings>(&format!("swipe_hold_ms = {ms}")).unwrap_err();
+        }
+    }
 
     #[test]
     fn smartshift_rejects_values_outside_the_persisted_contract() {

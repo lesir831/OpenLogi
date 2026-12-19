@@ -5,6 +5,7 @@
 use std::num::NonZeroU8;
 
 use openlogi_core::binding::{ButtonId, GestureDirection, SwipeAccumulator};
+use openlogi_core::config::SwipeHoldDelay;
 use tokio::sync::mpsc;
 use tracing::{debug, trace};
 
@@ -44,13 +45,17 @@ enum HoldState {
 }
 
 /// Begin a hold for `cid`, its swipe accumulator started fresh.
-fn begin_hold(cid: u16, button: ButtonId, overlap: bool, skip_first_raw_xy: bool) -> HoldState {
-    let mut swipe = SwipeAccumulator::default();
-    swipe.begin();
+fn begin_hold(
+    cid: u16,
+    button: ButtonId,
+    overlap: bool,
+    skip_first_raw_xy: bool,
+    delay: SwipeHoldDelay,
+) -> HoldState {
     HoldState::Holding {
         cid,
         button,
-        swipe,
+        swipe: SwipeAccumulator::started(delay),
         overlap,
         skip_first_raw_xy,
     }
@@ -58,8 +63,8 @@ fn begin_hold(cid: u16, button: ButtonId, overlap: bool, skip_first_raw_xy: bool
 
 /// Movement + button state accumulated across messages. Lives behind a `Mutex`
 /// because the channel's read thread invokes the listener by shared reference.
-#[derive(Default)]
 pub(super) struct CaptureAccum {
+    swipe_delay: Box<dyn Fn() -> SwipeHoldDelay + Send>,
     /// The hold owning raw-XY motion, if any (see [`HoldState`]).
     hold: HoldState,
     /// The armed gesture sources held in the last event, for edge detection:
@@ -72,6 +77,13 @@ pub(super) struct CaptureAccum {
     /// Diverted standard-button and wheel-hold CIDs held in the last event,
     /// in press order.
     buttons_down: Vec<u16>,
+}
+
+#[cfg(test)]
+impl Default for CaptureAccum {
+    fn default() -> Self {
+        Self::new(SwipeHoldDelay::default)
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +118,24 @@ fn captured_gesture_button(cid: u16, gesture_button_cids: &[(u16, ButtonId)]) ->
 }
 
 impl CaptureAccum {
+    pub(super) fn new(swipe_delay: impl Fn() -> SwipeHoldDelay + Send + 'static) -> Self {
+        Self {
+            swipe_delay: Box::new(swipe_delay),
+            hold: HoldState::Idle,
+            gestures_down: Vec::new(),
+            dpi_down: false,
+            buttons_down: Vec::new(),
+        }
+    }
+
+    /// Forget physical input across a power cycle, retaining the live delay source.
+    pub(super) fn reset(&mut self) {
+        self.hold = HoldState::Idle;
+        self.gestures_down.clear();
+        self.dpi_down = false;
+        self.buttons_down.clear();
+    }
+
     /// Update the accumulator and emit on a decoded `0x1b04` event: preserve
     /// physical button edges, and commit a gesture swipe the instant it
     /// crosses the threshold (mid-swipe, like Options+) rather than on release.
@@ -182,6 +212,7 @@ impl CaptureAccum {
                                 button,
                                 held.len() > 1,
                                 !self.gestures_down.contains(&cid),
+                                (self.swipe_delay)(),
                             ),
                             None => HoldState::Idle,
                         }

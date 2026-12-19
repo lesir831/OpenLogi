@@ -178,7 +178,7 @@ impl Session {
                 registry: &registry,
                 device_io,
             };
-            run_capture_session(route, spec, host).await
+            run_capture_session(route, spec, Default::default, host).await
         });
         Self { shutdown, task }
     }

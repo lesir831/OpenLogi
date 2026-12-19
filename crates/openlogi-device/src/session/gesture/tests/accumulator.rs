@@ -981,3 +981,42 @@ fn moderate_swipe_before_hold_gate_commits_on_post_gate_release() {
         "release-committed swipe must not also emit Click"
     );
 }
+
+#[test]
+fn swipe_hold_delay_is_sampled_on_each_hidpp_press_and_survives_reset() {
+    use openlogi_core::config::SwipeHoldDelay;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (delay, current) = tokio::sync::watch::channel(SwipeHoldDelay::MIN);
+    let mut acc = CaptureAccum::new(move || *current.borrow());
+    for expected in [
+        GestureDirection::Right,
+        GestureDirection::Click,
+        GestureDirection::Right,
+    ] {
+        handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+        delay.send_replace(SwipeHoldDelay::MAX);
+        stale_report(&mut acc, &tx);
+        handle_reprog(
+            &mut acc,
+            RawControlEvent::RawXy { dx: 120, dy: 0 },
+            GESTURE,
+            &[],
+            &[],
+            &tx,
+        );
+        handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+        assert_eq!(
+            next_gesture(&mut rx),
+            Ok(CapturedInput::Gesture(ButtonId::GestureButton, expected))
+        );
+        assert!(
+            next_gesture(&mut rx).is_err(),
+            "only one gesture per stroke"
+        );
+        if expected == GestureDirection::Click {
+            acc.reset();
+            delay.send_replace(SwipeHoldDelay::MIN);
+        }
+    }
+}

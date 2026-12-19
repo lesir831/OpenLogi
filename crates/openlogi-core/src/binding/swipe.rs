@@ -6,6 +6,7 @@
 use std::time::Instant;
 
 use super::GestureDirection;
+use crate::config::SwipeHoldDelay;
 
 /// Minimum dominant-axis travel (raw-XY units) before a held gesture commits to
 /// a direction. Tuned to match Logitech Options+'s responsiveness.
@@ -14,7 +15,7 @@ pub const GESTURE_SWIPE_THRESHOLD: i32 = 50;
 /// straight swipe commits. Grows with the dominant axis (`max(deadzone, 35%)`).
 pub const GESTURE_SWIPE_DEADZONE: i32 = 40;
 /// Dominant-axis travel (raw-XY units) that commits a clean swipe immediately
-/// without waiting for [`GESTURE_HOLD_FOR_SWIPE`]. A fast wrist flick often
+/// without waiting for the configured hold delay. A fast wrist flick often
 /// finishes under 160 ms while covering 600–1000+ units; at 6× the normal
 /// threshold (300 units), deliberate flicks commit mid-motion while quick
 /// clicks with incidental cursor drift still resolve to
@@ -35,13 +36,6 @@ pub const GESTURE_REPEAT_DISTANCE: i32 = 12 * GESTURE_SWIPE_THRESHOLD;
 /// How long the pointer must rest mid-hold to end a stroke: the next swipe then
 /// starts fresh and may repeat the last direction at the normal threshold.
 pub const GESTURE_REARM_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
-/// Minimum time a gesture button must be held before modest travel (below
-/// [`GESTURE_FLICK_DISTANCE`]) can commit to a swipe. Distinguishes a
-/// deliberate hold-and-swipe from a quick click whose cursor happened to be
-/// moving; a clean fast flick reaching [`GESTURE_FLICK_DISTANCE`] bypasses this
-/// gate mid-motion. Shared by both gesture paths (the HID++ thumb pad and the
-/// OS-hook Middle/Back/Forward buttons).
-pub const GESTURE_HOLD_FOR_SWIPE: std::time::Duration = std::time::Duration::from_millis(160);
 
 /// Classify the *running* raw-XY travel of a held gesture button into a
 /// directional swipe, the instant it commits — or `None` while it's still too
@@ -51,7 +45,7 @@ pub const GESTURE_HOLD_FOR_SWIPE: std::time::Duration = std::time::Duration::fro
 /// stays within `max(`[`GESTURE_SWIPE_DEADZONE`]`, 35% of dominant)`. Callers
 /// fire the bound action the moment this returns `Some` — mid-swipe, like
 /// Options+ — or re-evaluate accumulated travel on button release once
-/// [`GESTURE_HOLD_FOR_SWIPE`] has passed; a press that still does not qualify
+/// the configured hold delay has passed; a press that still does not qualify
 /// is treated as [`GestureDirection::Click`] on release.
 ///
 /// Coordinates follow the device's raw-XY convention (`+x` = right, `+y` =
@@ -210,6 +204,12 @@ impl ActiveStroke {
     }
 }
 
+impl SwipeHoldDelay {
+    fn elapsed(self, held_since: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(held_since) >= self.duration()
+    }
+}
+
 /// Lifecycle phase of a [`SwipeAccumulator`]. Encoding the hold stage as a sum
 /// type keeps impossible combinations (e.g. an uncommitted stroke with repeat
 /// state, or travel retained while idle) unrepresentable.
@@ -259,14 +259,14 @@ enum Phase {
 /// Middle/Back/Forward buttons (`openlogi-agent-core`'s CGEventTap). A gesture
 /// button's hold accumulates travel; [`Self::accumulate`] commits a direction
 /// mid-motion once travel passes [`GESTURE_SWIPE_THRESHOLD`] after
-/// [`GESTURE_HOLD_FOR_SWIPE`], or immediately before the hold gate on a clean
+/// the configured hold delay, or immediately before the hold gate on a clean
 /// fast flick reaching [`GESTURE_FLICK_DISTANCE`]. Travel then restarts so one
 /// hold can chain reversals or repeat continuously past the hold gate like
 /// Logitech Options+.
 ///
 /// On release, [`Self::end`] returns `None` when no hold was active or a swipe
 /// already fired; if nothing committed mid-motion, it re-evaluates accumulated
-/// travel once [`GESTURE_HOLD_FOR_SWIPE`] has passed and otherwise falls back
+/// travel once the configured hold delay has passed and otherwise falls back
 /// to [`GestureDirection::Click`].
 ///
 /// The two paths differ only in *what identifies the held control* (a
@@ -278,16 +278,31 @@ enum Phase {
 #[derive(Debug, Default)]
 pub struct SwipeAccumulator {
     phase: Phase,
+    delay: SwipeHoldDelay,
 }
 
 impl SwipeAccumulator {
-    /// Begin a fresh hold, resetting any prior travel or commit state.
+    /// Start a hold with the delay in effect at button-down. A settings
+    /// change during this gesture applies to the next press.
+    #[must_use]
+    pub fn started(delay: SwipeHoldDelay) -> Self {
+        Self::started_at(delay, Instant::now())
+    }
+
+    fn started_at(delay: SwipeHoldDelay, held_since: Instant) -> Self {
+        Self {
+            delay,
+            phase: Phase::Pending {
+                held_since,
+                travel: Travel::default(),
+                moved_at: None,
+            },
+        }
+    }
+
+    /// Begin a fresh hold with the same delay, clearing all previous travel.
     pub fn begin(&mut self) {
-        self.phase = Phase::Pending {
-            held_since: Instant::now(),
-            travel: Travel::default(),
-            moved_at: None,
-        };
+        *self = Self::started(self.delay);
     }
 
     /// Whether a hold is in progress (between [`Self::begin`] and [`Self::end`]),
@@ -299,16 +314,19 @@ impl SwipeAccumulator {
 
     /// Feed a pointer-move / raw-XY delta into the current hold. Returns
     /// `Some(direction)` the instant travel commits — after
-    /// [`GESTURE_HOLD_FOR_SWIPE`] at [`GESTURE_SWIPE_THRESHOLD`], or
+    /// the configured hold delay at [`GESTURE_SWIPE_THRESHOLD`], or
     /// immediately before the hold gate on a clean flick reaching
     /// [`GESTURE_FLICK_DISTANCE`] — then restarts travel so the same hold can
     /// commit again; `None` while still too short, too diagonal, or not
     /// holding.
     pub fn accumulate(&mut self, dx: i32, dy: i32) -> Option<GestureDirection> {
+        self.accumulate_at(dx, dy, Instant::now())
+    }
+
+    fn accumulate_at(&mut self, dx: i32, dy: i32, now: Instant) -> Option<GestureDirection> {
         if !self.is_holding() {
             return None;
         }
-        let now = Instant::now();
         self.apply_rest_pause(now, dx, dy);
 
         let (held_since, travel, active_dir) = match &mut self.phase {
@@ -325,8 +343,7 @@ impl SwipeAccumulator {
                 travel,
                 ..
             } => {
-                let held_long_enough =
-                    now.saturating_duration_since(*held_since) >= GESTURE_HOLD_FOR_SWIPE;
+                let held_long_enough = self.delay.elapsed(*held_since, now);
                 let dir = stroke.direction;
                 let (a, c) = (along(dir, dx, dy), across(dir, dx, dy));
                 // Continuation that arrives before the hold gate belongs to the
@@ -353,7 +370,7 @@ impl SwipeAccumulator {
         if let Some(dir) = active_dir {
             travel.clamp_reversal(dir);
         }
-        let held_long_enough = now.saturating_duration_since(held_since) >= GESTURE_HOLD_FOR_SWIPE;
+        let held_long_enough = self.delay.elapsed(held_since, now);
         let flick = travel.dominant() >= GESTURE_FLICK_DISTANCE;
         if (held_long_enough || flick)
             && let Some(dir) = detect_swipe(travel.x, travel.y)
@@ -416,17 +433,21 @@ impl SwipeAccumulator {
     /// - `None` when no hold was active (a stray or duplicate release) or when
     ///   a swipe already fired during this hold.
     /// - `Some(dir)` for a directional swipe when no swipe fired mid-motion,
-    ///   the hold passed [`GESTURE_HOLD_FOR_SWIPE`] by release time, and the
+    ///   the hold passed the configured hold delay by release time, and the
     ///   accumulated travel qualifies under [`detect_swipe`].
     /// - `Some(`[`GestureDirection::Click`]`)` for any other uncommitted hold
-    ///   (including a quick tap released before [`GESTURE_HOLD_FOR_SWIPE`] with
+    ///   (including a quick tap released before the configured hold delay with
     ///   modest cursor drift below [`GESTURE_FLICK_DISTANCE`]).
     pub fn end(&mut self) -> Option<GestureDirection> {
+        self.end_at(Instant::now())
+    }
+
+    fn end_at(&mut self, now: Instant) -> Option<GestureDirection> {
         match std::mem::take(&mut self.phase) {
             Phase::Pending {
                 held_since, travel, ..
             } => {
-                if Instant::now().saturating_duration_since(held_since) >= GESTURE_HOLD_FOR_SWIPE {
+                if self.delay.elapsed(held_since, now) {
                     detect_swipe(travel.x, travel.y).or(Some(GestureDirection::Click))
                 } else {
                     Some(GestureDirection::Click)
@@ -436,13 +457,13 @@ impl SwipeAccumulator {
         }
     }
 
-    /// Test-only seam: backdate the current hold so its [`GESTURE_HOLD_FOR_SWIPE`]
-    /// gate is already satisfied, letting a test exercise a committed swipe
+    /// Test-only seam: backdate the current hold so its configured hold
+    /// delay is already satisfied, letting a test exercise a committed swipe
     /// without sleeping. Real code never calls this — [`Self::begin`] records the
     /// true start instant. A no-op when not currently holding.
     #[doc(hidden)]
     pub fn backdate_hold_for_test(&mut self) {
-        let Some(backdated) = Instant::now().checked_sub(GESTURE_HOLD_FOR_SWIPE * 2) else {
+        let Some(backdated) = Instant::now().checked_sub(self.delay.duration() * 2) else {
             return;
         };
         match &mut self.phase {
@@ -603,6 +624,38 @@ mod tests {
     }
 
     // ── SwipeAccumulator (the shared mid-swipe state machine) ─────────────────
+
+    #[test]
+    fn swipe_hold_delay_controls_motion_release_and_repeats_at_the_boundary() {
+        let delay = SwipeHoldDelay::try_new(420).unwrap();
+        let mut immediate = SwipeAccumulator::started(SwipeHoldDelay::MIN);
+        assert_eq!(immediate.accumulate(49, 0), None);
+        assert_eq!(immediate.accumulate(1, 0), Some(GestureDirection::Right));
+        assert_eq!(immediate.end(), None);
+
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        for (release_ms, expected) in [
+            (419, GestureDirection::Click),
+            (420, GestureDirection::Right),
+        ] {
+            let mut acc = SwipeAccumulator::started_at(delay, start);
+            assert_eq!(acc.accumulate_at(120, 0, at(419)), None);
+            assert_eq!(acc.end_at(at(release_ms)), Some(expected));
+        }
+
+        let mut acc = SwipeAccumulator::started_at(delay, start);
+        assert_eq!(
+            acc.accumulate_at(GESTURE_FLICK_DISTANCE, 0, at(200)),
+            Some(GestureDirection::Right)
+        );
+        assert_eq!(acc.accumulate_at(GESTURE_REPEAT_DISTANCE, 0, at(419)), None);
+        assert_eq!(
+            acc.accumulate_at(GESTURE_REPEAT_DISTANCE, 0, at(420)),
+            Some(GestureDirection::Right)
+        );
+        assert_eq!(acc.end_at(at(420)), None);
+    }
 
     #[test]
     fn accumulator_commits_a_direction_once_after_the_hold_gate() {

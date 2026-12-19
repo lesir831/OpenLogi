@@ -63,14 +63,14 @@ fn test_dispatcher() -> (
 /// A hold of `press` begun now.
 fn held(press: PressToken) -> PressPhase {
     PressPhase::HeldAsGesture {
-        hold: GestureHold::new(press, Instant::now()),
+        hold: GestureHold::new(press, Instant::now(), SwipeHoldDelay::DEFAULT),
     }
 }
 
 /// A hold of `press` already past the swipe gate, so its next long-enough
 /// motion commits.
 fn held_for_swipe(press: PressToken) -> PressPhase {
-    let mut hold = GestureHold::new(press, Instant::now());
+    let mut hold = GestureHold::new(press, Instant::now(), SwipeHoldDelay::DEFAULT);
     hold.swipe.backdate_hold_for_test();
     PressPhase::HeldAsGesture { hold }
 }
@@ -198,7 +198,11 @@ fn an_aged_hold_yields_to_a_new_buttons_press() {
     presses.press(
         ButtonId::Back,
         PressPhase::HeldAsGesture {
-            hold: GestureHold::new(token(1, ButtonId::Back), pressed_at),
+            hold: GestureHold::new(
+                token(1, ButtonId::Back),
+                pressed_at,
+                SwipeHoldDelay::DEFAULT,
+            ),
         },
     );
     assert!(
@@ -1289,7 +1293,6 @@ fn a_native_press_after_a_lost_hold_passes_both_edges() {
 #[test]
 fn a_re_press_ends_a_lost_hold_before_its_motion_commits_a_phantom_swipe() {
     use super::super::button::ButtonRuntimeEvent;
-    use openlogi_core::binding::GESTURE_HOLD_FOR_SWIPE;
 
     let (dispatcher, mut owner, events) = test_dispatcher();
     let hooks = Arc::new(RwLock::new(HookMaps {
@@ -1323,7 +1326,7 @@ fn a_re_press_ends_a_lost_hold_before_its_motion_commits_a_phantom_swipe() {
     assert_eq!(back(true), EventDisposition::Suppress);
     assert_stale_hold_ended(&events, &hold);
 
-    thread::sleep(GESTURE_HOLD_FOR_SWIPE);
+    thread::sleep(SwipeHoldDelay::DEFAULT.duration());
     assert_eq!(
         handle_moved(GESTURE_SWIPE_THRESHOLD + 10, 0, &hooks, &dispatcher),
         EventDisposition::PassThrough
@@ -1569,5 +1572,50 @@ fn quick_tap_with_modest_drift_still_dispatches_click_on_release() {
         events.recv_timeout(Duration::from_secs(1)),
         Ok(ButtonRuntimeEvent::Ended { .. })
     ));
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn swipe_hold_delay_is_sampled_on_hook_press() {
+    use super::super::button::ButtonRuntimeEvent;
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        swipe_hold_ms: SwipeHoldDelay::MIN,
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Click, Action::ShowDesktop),
+                (GestureDirection::Right, Action::NextDesktop),
+            ]),
+        )]),
+        ..HookMaps::default()
+    }));
+    let m650 = m650_bluetooth();
+    let back = |pressed| {
+        handle_button(
+            ButtonId::Back,
+            pressed,
+            Some(&m650),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+        )
+    };
+    let next = || events.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    for expected in [Action::NextDesktop, Action::ShowDesktop] {
+        assert_eq!(back(true), EventDisposition::Suppress);
+        assert!(matches!(next(), ButtonRuntimeEvent::Started(_)));
+        hooks.write().unwrap().swipe_hold_ms = SwipeHoldDelay::MAX;
+        handle_moved(120, 0, &hooks, &dispatcher);
+        assert_eq!(back(false), EventDisposition::Suppress);
+        let ButtonRuntimeEvent::Triggered { action, .. } = next() else {
+            panic!("expected action")
+        };
+        assert_eq!(action, expected);
+        assert!(matches!(next(), ButtonRuntimeEvent::Ended { .. }));
+    }
     assert!(owner.shutdown());
 }

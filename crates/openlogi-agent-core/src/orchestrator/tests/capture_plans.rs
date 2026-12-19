@@ -86,6 +86,23 @@ fn a_device_wake_does_not_rearm_other_routes_but_system_resume_does() {
 }
 
 #[test]
+fn config_reload_publishes_swipe_hold_delay_without_rearming_capture() {
+    use openlogi_core::config::SwipeHoldDelay;
+
+    let mut orch = orchestrator(Config::default());
+    let mouse = direct_inventory(Some("mouse"), [1, 2, 3, 4]);
+    orch.refresh_inventory(&[mouse], &[], false);
+    let before = Arc::clone(&orch.shared.capture_plans.borrow());
+    let hooks = Arc::clone(&orch.shared.hook_maps);
+    assert_eq!(hooks.read().unwrap().swipe_hold_ms, SwipeHoldDelay::DEFAULT);
+    let mut config = Config::default();
+    config.app_settings.swipe_hold_ms = SwipeHoldDelay::MIN;
+    orch.reload_config(config);
+    assert_eq!(hooks.read().unwrap().swipe_hold_ms, SwipeHoldDelay::MIN);
+    assert_eq!(orch.shared.capture_plans.borrow().plans(), before.plans());
+}
+
+#[test]
 fn config_reload_publishes_scroll_preferences_without_restarting_the_hook() {
     let mut orch = orchestrator(Config::default());
     let preferences = Arc::clone(&orch.shared.scroll_preferences);

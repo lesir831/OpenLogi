@@ -65,6 +65,7 @@ async fn gesture_capture_replay_restores_original_reporting_on_normal_shutdown()
             divert_gesture_sources: vec![GESTURE_CID],
             ..CaptureSpec::default()
         },
+        Default::default,
         host,
     );
 
@@ -379,6 +380,7 @@ async fn capture_replay_failed_wake_discovery_restores_before_retry() {
                             divert_gesture_sources: vec![cid],
                             ..CaptureSpec::default()
                         },
+                        Default::default,
                         host,
                     )
                     .await
@@ -411,6 +413,7 @@ async fn capture_replay_without_wake_feature_stays_active_until_shutdown() {
             divert_gesture_sources: vec![GESTURE_CID],
             ..CaptureSpec::default()
         },
+        Default::default,
         host,
     );
     tokio::pin!(capture);

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use openlogi_core::binding::{
     Action, Binding, ButtonId, GestureDirection, SwipeAccumulator, default_binding,
 };
-use openlogi_core::config::KeyTrigger;
+use openlogi_core::config::{KeyTrigger, SwipeHoldDelay};
 use openlogi_hid::DeviceRoute;
 use openlogi_hook::{
     EventDevice, EventDisposition, Hook, HookEvent, KeyEvent, MouseEvent, source_is_remappable,
@@ -44,6 +44,8 @@ pub struct HookMaps {
     /// gesture mode), so a hold+swipe resolves to a bound action. HID++
     /// gesture sources use the gesture watcher's separate map instead.
     pub gestures: BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
+    /// App-wide delay sampled by both the OS hook and HID++ at button-down.
+    pub(crate) swipe_hold_ms: SwipeHoldDelay,
     /// The pointer context that selected this snapshot, or `None` for the
     /// focused policy.
     pub(crate) pointer: Option<PointerSelection>,
@@ -169,13 +171,11 @@ struct GestureHold {
 
 impl GestureHold {
     /// Hold the press the accepted lifecycle `Down` returned.
-    fn new(press: PressToken, now: Instant) -> Self {
-        let mut swipe = SwipeAccumulator::default();
-        swipe.begin();
+    fn new(press: PressToken, now: Instant, delay: SwipeHoldDelay) -> Self {
         Self {
             started_at: now,
             press,
-            swipe,
+            swipe: SwipeAccumulator::started(delay),
         }
     }
 
@@ -516,12 +516,12 @@ fn handle_button(
     }
     // `try_read` only: a blocking read on the tap thread freezes every pointer
     // event while a config rebuild holds the write lock. Fail open if unavailable.
-    let (binding, is_gesture, pointer, diverted) =
-        hooks.try_read().map_or((None, false, None, None), |maps| {
+    let (binding, gesture_delay, pointer, diverted) =
+        hooks.try_read().map_or((None, None, None, None), |maps| {
             let (binding, is_gesture) = maps.press_binding(id);
             (
                 binding,
-                is_gesture,
+                is_gesture.then_some(maps.swipe_hold_ms),
                 maps.pointer_press(id),
                 maps.diverted_press(id, device),
             )
@@ -532,7 +532,7 @@ fn handle_button(
             id,
             device,
             binding,
-            is_gesture,
+            gesture_delay,
             ActionDispatchTarget::for_pointer(pointer, capture_safari_pid),
             dispatcher,
         ),
@@ -558,11 +558,11 @@ fn start_press(
     id: ButtonId,
     device: Option<&EventDevice>,
     binding: Option<Binding>,
-    is_gesture: bool,
+    gesture_delay: Option<SwipeHoldDelay>,
     target: ActionDispatchTarget,
     dispatcher: &ActionDispatcher,
 ) -> PressPhase {
-    if is_gesture {
+    if let Some(delay) = gesture_delay {
         // A refused admission — a second gesture button, or the same button
         // from another device, pressed mid-hold — falls through to the
         // single-action path: the first hold wins and this press still means
@@ -577,7 +577,7 @@ fn start_press(
                 return dispatcher
                     .try_hook_button_down(device, id, None, target)
                     .map_or(PressPhase::Passthrough, |press| PressPhase::HeldAsGesture {
-                        hold: GestureHold::new(press, now),
+                        hold: GestureHold::new(press, now, delay),
                     });
             }
         }

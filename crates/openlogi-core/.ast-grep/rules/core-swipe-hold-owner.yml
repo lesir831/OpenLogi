@@ -1,0 +1,14 @@
+id: core-swipe-hold-owner
+language: rust
+severity: error
+message: Start each gesture via openlogi_core::binding::SwipeAccumulator::started with the configured delay at button-down.
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/openlogi-core/src/binding/swipe.rs
+rule:
+  any:
+    - pattern: SwipeAccumulator::default()
+    - pattern: SwipeAccumulator::started(Default::default())
+    - pattern: SwipeAccumulator::started(SwipeHoldDelay::default())
+    - pattern: SwipeAccumulator::started(SwipeHoldDelay::DEFAULT)
