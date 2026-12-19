@@ -34,7 +34,8 @@ pub(super) use gpui_kit::component::{
 pub(super) use gpui_updater::{UpdateStatus, Updater};
 pub(super) use openlogi_core::brand::{HELP_URL, RELEASES_URL, REPO_URL};
 pub(super) use openlogi_core::config::{
-    Appearance, AssetSourcePreference, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
+    Appearance, AssetSourcePreference, SwipeHoldDelay, ThumbwheelSensitivity, UiScale,
+    VerticalScrollSensitivity,
 };
 
 use crate::features::pointer::momentum::{MomentumPanel, MomentumScope};
@@ -129,6 +130,7 @@ pub struct SettingsView {
     language_select: Entity<SelectState<Vec<language::LanguageOption>>>,
     asset_source_select: Entity<SelectState<Vec<assets::AssetSourceOption>>>,
     thumbwheel_sensitivity: CommitSlider<ThumbwheelSensitivity>,
+    swipe_hold: CommitSlider<SwipeHoldDelay>,
     vertical_scroll_sensitivity: CommitSlider<VerticalScrollSensitivity>,
     /// The General page's momentum-scrolling card: the app-wide default.
     momentum_panel: Entity<MomentumPanel>,
@@ -208,6 +210,13 @@ impl SettingsView {
 
         let thumbwheel_sensitivity = Self::thumbwheel_sensitivity_slider(cx);
         let vertical_scroll_sensitivity = Self::vertical_scroll_sensitivity_slider(cx);
+        let swipe_hold = CommitSlider::new(
+            SliderRange::new(SwipeHoldDelay::MIN, SwipeHoldDelay::MAX),
+            AppState::try_read(cx)
+                .map_or(SwipeHoldDelay::DEFAULT, |s| s.app_settings().swipe_hold_ms),
+            cx,
+            |_, delay, cx| general::commit_swipe_hold(delay, cx),
+        );
         let momentum_panel = cx.new(|cx| MomentumPanel::new(MomentumScope::General, cx));
 
         // Poll the agent's live event monitor while this window is open. The task
@@ -251,6 +260,7 @@ impl SettingsView {
             language_select,
             asset_source_select,
             thumbwheel_sensitivity,
+            swipe_hold,
             vertical_scroll_sensitivity,
             momentum_panel,
             updater,
@@ -453,16 +463,18 @@ impl Render for SettingsView {
             cx,
         );
         // A failed write restores AppState's persisted configuration. Re-seat
-        // these independently owned sliders so neither can keep presenting the
+        // these independently owned sliders so none keeps presenting the
         // rejected value after that rollback.
         if let Some(settings) = AppState::try_read(cx).map(AppState::app_settings) {
-            let (vertical_scroll, thumbwheel) = (
+            let (vertical_scroll, thumbwheel, swipe_hold) = (
                 settings.vertical_scroll_sensitivity,
                 settings.thumbwheel_sensitivity,
+                settings.swipe_hold_ms,
             );
             self.vertical_scroll_sensitivity
                 .sync(vertical_scroll, window, cx);
             self.thumbwheel_sensitivity.sync(thumbwheel, window, cx);
+            self.swipe_hold.sync(swipe_hold, window, cx);
         }
         let pal = theme::palette(cx);
         let view = cx.entity();
@@ -485,9 +497,10 @@ impl Render for SettingsView {
                 group_ix: None,
             })
             .page(general::general_page(
-                general::SensitivitySliders {
+                general::GeneralSliders {
                     vertical_scroll: self.vertical_scroll_sensitivity.slider().clone(),
                     thumbwheel: self.thumbwheel_sensitivity.slider().clone(),
+                    swipe_hold: self.swipe_hold.slider().clone(),
                 },
                 self.momentum_panel.clone(),
                 self.registration_status,

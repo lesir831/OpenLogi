@@ -7,7 +7,7 @@ use crate::platform::app_icon::AppIconExt as _;
 use gpui_kit::component::ThemeMode;
 use openlogi_core::config::{
     AppIcon, AppSettings, Appearance, AssetSourcePreference, DeviceViewMode, MomentumScrolling,
-    MouseProfileTarget, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
+    MouseProfileTarget, SwipeHoldDelay, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
 };
 use openlogi_core::update_feed::UpdateChannel;
 
@@ -288,6 +288,15 @@ impl AppState {
         self.config
             .edit(|config| config.app_settings.thumbwheel_sensitivity = sensitivity);
         self.persist_and_reload("thumbwheel sensitivity");
+        StateEvent::SettingsChanged.into()
+    }
+    /// Save the app-wide delay and publish it for the next gesture press.
+    pub fn commit_swipe_hold_delay(&mut self, delay: SwipeHoldDelay) -> StateEvents {
+        if self.config.app_settings.swipe_hold_ms != delay {
+            self.config
+                .edit(|config| config.app_settings.swipe_hold_ms = delay);
+            self.persist_and_reload("swipe hold delay");
+        }
         StateEvent::SettingsChanged.into()
     }
     /// Persist the application target for mouse button profiles and reload the

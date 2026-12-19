@@ -76,6 +76,10 @@ optional physical device key.
 - `vertical_scroll_sensitivity`, from `1` through `100` (`14` is 1×);
   continuous trackpad input remains native
 - `thumbwheel_sensitivity`, from `1` through `100` (`14` is 1×)
+- `swipe_hold_ms`, from `0` through `500` milliseconds (default `160`). Set it
+  under **Settings → General → Swipe delay**. A shorter delay makes ordinary
+  swipes easier to trigger but may turn clicks with pointer drift into swipes.
+  Zero removes the wait. The distance and direction checks still apply.
 - `[app_settings.momentum_scrolling]` (off by default) is momentum scrolling
   for every mouse whose `smooth_wheel` is on; a device's own
   `momentum_scrolling` table overrides it. When SmartShift lets the wheel
@@ -764,23 +768,20 @@ and turning gestures back on restores the saved directions. The setting is per
 device, not per application: an app profile that gives the button its own
 action replaces the wheel hold in that application.
 
-A button in gesture mode resolves swipes across both HID++ raw-XY capture and
-the OS mouse hook using the same thresholds:
+Both HID++ and the OS mouse hook use the app-wide `swipe_hold_ms` value
+in effect when the gesture button goes down. Changing it takes effect on the
+next press, even for a connected mouse.
 
-- **Mid-motion commit:** after 160 ms of hold, straight travel of at least 50
-  raw-XY units (with cross-axis drift within `max(40, 35%)`) commits a
-  directional swipe immediately. A fast straight flick reaching 300 units
-  commits mid-motion immediately without waiting for the 160 ms hold gate.
-- **Chaining and repeats:** once committed, passing the 160 ms hold gate lets
-  reversals fire at the 50-unit threshold and continuous motion repeat every
-  600 units (before 160 ms, a reversal requires 300 units and continuation
-  after an early flick does not accrue toward a repeat). A curved tail on the
-  same stroke does not turn perpendicular; a 250 ms rest starts a fresh stroke.
-- **Release fallback:** releasing a hold that already swiped fires nothing
-  else. Releasing after 160 ms with no mid-motion commit classifies any
-  accumulated travel as a swipe before falling back to `Click`. Quick taps
-  released before 160 ms with modest cursor drift (under 300 units) stay
-  `Click`.
+- After the delay, straight travel of at least 50 raw-XY units with cross-axis
+  drift within `max(40, 35%)` triggers a swipe. A fast straight flick reaching
+  300 units can trigger immediately.
+- Once the delay has elapsed, a reversal takes 50 units and continuous motion
+  repeats every 600 units. Before then a reversal needs 300 units and travel
+  after an early flick does not count toward a repeat. A curved tail on the
+  same stroke does not turn perpendicular. A 250 ms rest starts a fresh stroke.
+- Releasing after a swipe fires nothing else. Otherwise, a release at or after
+  the delay rechecks accumulated movement before falling back to `Click`.
+  A quick tap released before the delay with modest drift stays a `Click`.
 
 An Actions Ring entry wraps the action and may add an icon or literal label:
 

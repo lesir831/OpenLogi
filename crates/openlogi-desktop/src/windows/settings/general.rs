@@ -3,7 +3,8 @@
 use super::{
     App, AppState, Entity, FluentBuilder, IconName, InteractiveElement, ParentElement,
     SettingField, SettingGroup, SettingItem, SettingPage, SharedString, Slider, SliderState,
-    Styled, ThumbwheelSensitivity, VerticalScrollSensitivity, theme,
+    StatefulInteractiveElement, Styled, SwipeHoldDelay, ThumbwheelSensitivity,
+    VerticalScrollSensitivity, div, theme,
 };
 use crate::ui::commit_slider::SliderUnit;
 use crate::ui::slider_row::SliderRow;
@@ -11,28 +12,33 @@ use crate::ui::theme::FocusRingStyle as _;
 use crate::ui::theme::PressableStyle as _;
 use crate::ui::theme::Typography as _;
 use gpui_kit::base::Button as BaseButton;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
 use openlogi_core::config::MouseProfileTarget;
 
 use crate::features::pointer::momentum::MomentumPanel;
 use crate::platform::registration::ServiceStatus;
 
-/// The page's two sensitivity sliders, named so a call site cannot swap two
+/// The page's sliders, named so a call site cannot swap two
 /// same-typed `Entity<SliderState>`s without the compiler noticing.
-pub(super) struct SensitivitySliders {
+pub(super) struct GeneralSliders {
     pub(super) vertical_scroll: Entity<SliderState>,
     pub(super) thumbwheel: Entity<SliderState>,
+    pub(super) swipe_hold: Entity<SliderState>,
 }
 
 pub(super) fn general_page(
-    sliders: SensitivitySliders,
+    sliders: GeneralSliders,
     momentum: Entity<MomentumPanel>,
     registration_status: ServiceStatus,
 ) -> SettingPage {
-    let SensitivitySliders {
+    let GeneralSliders {
         vertical_scroll,
         thumbwheel,
+        swipe_hold,
     } = sliders;
     let group = SettingGroup::new()
         .item(mouse_profile_target_item())
@@ -50,7 +56,8 @@ pub(super) fn general_page(
             thumbwheel,
             ThumbwheelSensitivity::MAX,
             ThumbwheelSensitivity::DEFAULT,
-        ));
+        ))
+        .item(swipe_hold_item(swipe_hold));
     // Only macOS animates a desktop switch, so only macOS shows the switch.
     // `cfg!` keeps the item and its setter compiled, and used, everywhere.
     let group = if cfg!(target_os = "macos") {
@@ -237,6 +244,67 @@ fn sensitivity_item<T: SliderUnit + std::fmt::Display>(
     .keywords([title, description])
 }
 
+pub(super) fn commit_swipe_hold(delay: SwipeHoldDelay, cx: &mut App) {
+    AppState::apply(cx, |state| state.commit_swipe_hold_delay(delay));
+}
+
+fn swipe_hold_item(slider: Entity<SliderState>) -> SettingItem {
+    let title = tr!("pointer.swipe_hold_delay");
+    let description = tr!("pointer.swipe_hold_description");
+    let keywords = [title.clone(), description.clone()];
+    SettingItem::render(move |_, _, cx| {
+        let pal = theme::palette(cx);
+        let state = slider.read(cx);
+        let value = SwipeHoldDelay::from_slider(state.value().start());
+        let step = state.step_value();
+        let track = div()
+            .id("swipe-hold-delay")
+            .debug_selector(|| "swipe-hold-delay".into())
+            .w_full()
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.focus_ring(pal))
+            .on_key_down(move |event, _, cx| {
+                let next = match event.keystroke.key.as_str() {
+                    "left" | "down" => SwipeHoldDelay::from_slider(value.to_slider() - step),
+                    "right" | "up" => SwipeHoldDelay::from_slider(value.to_slider() + step),
+                    "home" => SwipeHoldDelay::MIN,
+                    "end" => SwipeHoldDelay::MAX,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                commit_swipe_hold(next, cx);
+            })
+            .child(
+                Slider::new(&slider)
+                    .horizontal()
+                    .accessibility_label(title.clone()),
+            );
+        SliderRow::new(title.clone(), track)
+            .value(
+                format!("{value} ms"),
+                [format!("{} ms", SwipeHoldDelay::MAX)],
+            )
+            .map(|row| {
+                if value == SwipeHoldDelay::DEFAULT {
+                    row.marker(tr!("common.default"))
+                } else {
+                    row.marker(
+                        Button::new("reset-swipe-hold")
+                            .debug_selector(|| "reset-swipe-hold".into())
+                            .ghost()
+                            .xsmall()
+                            .label(tr!("pointer.swipe_hold_reset"))
+                            .on_click(|_, _, cx| commit_swipe_hold(SwipeHoldDelay::DEFAULT, cx)),
+                    )
+                }
+            })
+            .description(description.clone())
+            .compact()
+    })
+    .keywords(keywords)
+}
+
 /// The launch-at-login switch — a persisted config value the agent reads
 /// (the sunk switch); the setter never unregisters.
 fn launch_at_login_item() -> SettingItem {
@@ -297,6 +365,83 @@ mod tests {
     };
     use openlogi_core::config::{Config, UiScale};
 
+    fn open_general(cx: &mut TestAppContext, scale: UiScale, read_only: bool) -> VisualTestContext {
+        let handle = cx.update(|cx| {
+            let mut config = Config::ephemeral();
+            config.app_settings.ui_scale = scale;
+            let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+            let resolver = AssetResolver::new();
+            let mut sources = Sources::in_memory(config, &resolver, commands);
+            if read_only {
+                sources.persistence = ConfigPersistence::ReadOnly("read-only test".into());
+            }
+            AppState::set_global(cx.new(|_| AppState::new(sources)), cx);
+            settings::open(cx);
+            cx.global::<WindowRegistry>().settings.unwrap()
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(size(px(920.), px(640.)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual
+    }
+
+    #[gpui::test]
+    fn swipe_hold_slider_commits_resets_and_rolls_back_failed_saves(cx: &mut TestAppContext) {
+        let _locale = LOCALE_LOCK.lock().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::register_builtin_themes(cx);
+        });
+        rust_i18n::set_locale("zh-CN");
+        for read_only in [false, true] {
+            let mut visual = open_general(cx, UiScale::Normal, read_only);
+            let track = visual.debug_bounds("swipe-hold-delay").unwrap();
+            assert!(track.size.width > px(100.));
+            assert!(visual.debug_bounds("reset-swipe-hold").is_none());
+            visual.simulate_click(track.center(), Modifiers::default());
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let value = AppState::try_read(cx).unwrap().app_settings().swipe_hold_ms;
+                if read_only {
+                    assert_eq!(value, SwipeHoldDelay::DEFAULT);
+                } else {
+                    assert_eq!(value.into_inner(), 250);
+                }
+            });
+            let reset = visual.debug_bounds("reset-swipe-hold");
+            if read_only {
+                assert!(
+                    reset.is_none(),
+                    "rejected value must disappear from the slider"
+                );
+            } else {
+                visual.simulate_keystrokes("right");
+                visual.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert_eq!(
+                        AppState::try_read(cx)
+                            .unwrap()
+                            .app_settings()
+                            .swipe_hold_ms
+                            .into_inner(),
+                        251
+                    );
+                });
+                visual.simulate_click(reset.unwrap().center(), Modifiers::default());
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                assert!(visual.debug_bounds("reset-swipe-hold").is_none());
+            }
+            visual.update(|window, cx| {
+                assert_eq!(
+                    AppState::try_read(cx).unwrap().app_settings().swipe_hold_ms,
+                    SwipeHoldDelay::DEFAULT
+                );
+                window.remove_window();
+            });
+        }
+        rust_i18n::set_locale("en");
+    }
+
     #[gpui::test]
     fn mouse_profile_target_choices_update_state_and_respect_failed_saves(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
@@ -311,22 +456,7 @@ mod tests {
             ("en", UiScale::Normal, true),
         ] {
             rust_i18n::set_locale(locale);
-            let handle = cx.update(|cx| {
-                let mut config = Config::ephemeral();
-                config.app_settings.ui_scale = scale;
-                let (commands, _) = tokio::sync::mpsc::unbounded_channel();
-                let resolver = AssetResolver::new();
-                let mut sources = Sources::in_memory(config, &resolver, commands);
-                if read_only {
-                    sources.persistence = ConfigPersistence::ReadOnly("read-only test".into());
-                }
-                AppState::set_global(cx.new(|_| AppState::new(sources)), cx);
-                settings::open(cx);
-                cx.global::<WindowRegistry>().settings.unwrap()
-            });
-            let mut visual = VisualTestContext::from_window(handle.into(), cx);
-            visual.simulate_resize(size(px(920.), px(640.)));
-            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let mut visual = open_general(cx, scale, read_only);
             let viewport = Bounds::new(point(px(0.), px(0.)), size(px(920.), px(640.)));
             let pointer = visual.debug_bounds("mouse-profile-pointer").unwrap();
             let focused = visual.debug_bounds("mouse-profile-focused").unwrap();
